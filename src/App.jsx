@@ -30,6 +30,7 @@ import {
   getFirestore,
   collection,
   onSnapshot,
+  runTransaction,
   doc,
   setDoc,
   deleteDoc,
@@ -61,7 +62,33 @@ const appId =
   typeof __app_id !== "undefined" && __app_id ? __app_id : "w9001-holiday";
 
 // --- Constants ---
-const YEAR = 2026;
+const MIN_YEAR = 2026;
+const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
+const TAIPEI_YEAR = taipeiNow.getUTCFullYear();
+const MAX_YEAR = Math.max(2027, TAIPEI_YEAR);
+const DEFAULT_YEAR = Math.max(MIN_YEAR, TAIPEI_YEAR);
+const DEFAULT_MONTH = TAIPEI_YEAR < MIN_YEAR ? 1 : taipeiNow.getUTCMonth() + 1;
+
+const monthKey = (year, month) => `${year}-${String(month).padStart(2, "0")}`;
+const isDateInMonth = (date, year, month) => {
+  const [dateYear, dateMonth] = date.split("-").map(Number);
+  return dateYear === year && dateMonth === month;
+};
+const normalizeLockedMonth = (value) =>
+  /^(0?[1-9]|1[0-2])$/.test(String(value))
+    ? monthKey(2026, Number(value))
+    : value;
+const isMonthLocked = (lockedMonths, year, month) =>
+  lockedMonths.some((value) => normalizeLockedMonth(value) === monthKey(year, month));
+
+const getISOWeekKey = (dateStr) => {
+  const d = new Date(dateStr);
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  const isoYear = d.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const week = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${isoYear}-W${week}`;
+};
 // 標籤顏色：加入藍色與紫色
 const COLORS = [
   "#FCA5A5",
@@ -88,7 +115,7 @@ const paiXiuLabel = (r) =>
 // 12/1 起：取消週六每月 1 次限制，排休只能排週二到週五
 const NEW_PAIXIU_RULE_START = "2026-12-01";
 // 2027/1/1 起提示文字不再顯示「12月起」
-const RULE_PREFIX = new Date() < new Date(2027, 0, 1) ? "12月起" : "";
+const RULE_PREFIX = TAIPEI_YEAR < 2027 ? "12月起" : "";
 // 設定假別顯示的強制順序
 const LEAVE_ORDER = [
   "排休",
@@ -138,9 +165,9 @@ export default function App() {
   });
 
   // --- UI State ---
-  const [currentMonth, setCurrentMonth] = useState(() => {
-    const tw = new Date(Date.now() + 8 * 60 * 60 * 1000);
-    return tw.getUTCMonth() + 1;
+  const [currentMonth, setCurrentMonth] = useState({
+    year: DEFAULT_YEAR,
+    month: DEFAULT_MONTH,
   });
   const [loading, setLoading] = useState(true);
 
@@ -380,8 +407,8 @@ export default function App() {
           <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
             <div className="xl:col-span-3">
               <Calendar
-                year={YEAR}
-                month={currentMonth}
+                year={currentMonth.year}
+                month={currentMonth.month}
                 setMonth={setCurrentMonth}
                 staffList={staffList}
                 leaveTypes={leaveTypes}
@@ -395,6 +422,7 @@ export default function App() {
             </div>
             <div className="xl:col-span-1">
               <ApplicationForm
+                calendarYear={currentMonth.year}
                 staffList={staffList}
                 leaveTypes={leaveTypes}
                 records={records}
@@ -476,14 +504,23 @@ function Calendar({
 }) {
   const daysInMonth = new Date(year, month, 0).getDate();
   const firstDay = new Date(year, month - 1, 1).getDay(); // 0=Sun, 6=Sat
-  const isLocked = lockedMonths.includes(month);
+  const isLocked = isMonthLocked(lockedMonths, year, month);
+
+  const moveMonth = (offset) => {
+    setMonth(({ year, month }) => {
+      const next = new Date(year, month - 1 + offset, 1);
+      const nextYear = next.getFullYear();
+      if (nextYear < MIN_YEAR || nextYear > MAX_YEAR) return { year, month };
+      return { year: nextYear, month: next.getMonth() + 1 };
+    });
+  };
 
   const [cancelTarget, setCancelTarget] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
 
   const requestCancelLeave = (record) => {
-    const recMonth = parseInt(record.date.split("-")[1], 10);
-    if (!isAdmin && lockedMonths.includes(recMonth)) {
+    const [recYear, recMonth] = record.date.split("-").map(Number);
+    if (!isAdmin && isMonthLocked(lockedMonths, recYear, recMonth)) {
       setErrorMsg("該月份已鎖定，一般人員無法取消休假！");
       return;
     }
@@ -546,9 +583,9 @@ function Calendar({
         }`}
       >
         <button
-          onClick={() => setMonth((m) => m - 1)}
+          onClick={() => moveMonth(-1)}
           className={`btn-icon ${
-            month === 1 ? "invisible" : "hover:bg-slate-100"
+            year === MIN_YEAR && month === 1 ? "invisible" : "hover:bg-slate-100"
           }`}
         >
           <ChevronLeft /> 上個月
@@ -564,9 +601,9 @@ function Calendar({
           </h2>
         </div>
         <button
-          onClick={() => setMonth((m) => m + 1)}
+          onClick={() => moveMonth(1)}
           className={`btn-icon ${
-            month === 12 ? "invisible" : "hover:bg-slate-100"
+            year === MAX_YEAR && month === 12 ? "invisible" : "hover:bg-slate-100"
           }`}
         >
           下個月 <ChevronRight />
@@ -756,7 +793,47 @@ function Calendar({
 // ==========================================
 // FRONTEND: Application Form
 // ==========================================
+function quotaForYear(staff, typeId, year) {
+  const annualQuota =
+    String(year) === "2026" ? undefined : staff?.quotaByYear?.[String(year)]?.[typeId];
+  return annualQuota ?? (staff?.quotas?.[typeId] || 0);
+}
+
+function usedInYear(records, staffId, typeId, year) {
+  return records
+    .filter(
+      (r) =>
+        r.staffId === staffId &&
+        r.typeId === typeId &&
+        r.status === "normal" &&
+        r.date?.slice(0, 4) === String(year)
+    )
+    .reduce((sum, r) => sum + Number(r.amount), 0);
+}
+
+function annualLeaveCarryIn(staff, leaveTypes, records, year) {
+  if (year <= MIN_YEAR || !staff) return 0;
+  const annualLeave = leaveTypes.find((type) => type.name === "特休");
+  if (!annualLeave) return 0;
+
+  let carryIn = 0;
+  for (let previousYear = MIN_YEAR; previousYear < year; previousYear++) {
+    const quota = Number(quotaForYear(staff, annualLeave.id, previousYear));
+    const used = usedInYear(records, staff.id, annualLeave.id, previousYear);
+    carryIn = Math.max(0, quota + carryIn - used);
+  }
+  return carryIn;
+}
+
+function availableForYear(staff, typeId, year, leaveTypes, records) {
+  const quota = quotaForYear(staff, typeId, year);
+  const annualLeave = leaveTypes.find((type) => type.name === "特休");
+  if (year <= MIN_YEAR || typeId !== annualLeave?.id) return quota;
+  return Number(quota) + annualLeaveCarryIn(staff, leaveTypes, records, year);
+}
+
 function ApplicationForm({
+  calendarYear,
   staffList,
   leaveTypes,
   records,
@@ -784,26 +861,21 @@ function ApplicationForm({
     );
   }, [staffList]);
 
+  const quotaYear = startDate ? Number(startDate.slice(0, 4)) : calendarYear;
+  const selectedStaff = staffList.find((s) => s.id === staffId);
+  const annualLeave = leaveTypes.find((type) => type.name === "特休");
+
   // Available types logic based on quota
   const availableTypes = useMemo(() => {
-    if (!staffId) return [];
-    const staff = staffList.find((s) => s.id === staffId);
-    if (!staff) return [];
+    if (!staffId || !selectedStaff) return [];
 
     return leaveTypes.filter((type) => {
       if (isAdmin) return true; // Admin ignores quotas
-      const quota = staff.quotas?.[type.id] || 0;
-      const used = records
-        .filter(
-          (r) =>
-            r.staffId === staffId &&
-            r.typeId === type.id &&
-            r.status === "normal"
-        )
-        .reduce((sum, r) => sum + Number(r.amount), 0);
-      return quota - used > 0;
+      const available = availableForYear(selectedStaff, type.id, quotaYear, leaveTypes, records);
+      const used = usedInYear(records, staffId, type.id, quotaYear);
+      return available - used > 0;
     });
-  }, [staffId, leaveTypes, staffList, records, isAdmin]);
+  }, [staffId, selectedStaff, leaveTypes, records, isAdmin, quotaYear]);
 
   const handleStartDateChange = (e) => {
     const val = e.target.value;
@@ -812,13 +884,6 @@ function ApplicationForm({
   };
 
   const getDayOfWeek = (dateStr) => new Date(dateStr).getDay();
-  const getWeekNumber = (dateStr) => {
-    const d = new Date(dateStr);
-    d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
-    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-    return Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
-  };
-
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!staffId || !typeId || !startDate || !endDate) {
@@ -858,30 +923,39 @@ function ApplicationForm({
         throw new Error("所選區間皆為假日，無須請假");
 
       if (!isAdmin) {
-        let totalNeeded = datesToApply.length * dailyAmount;
-        const currentQuota = staff.quotas?.[typeId] || 0;
-        const currentUsed = records
-          .filter(
-            (r) =>
-              r.staffId === staffId &&
-              r.typeId === typeId &&
-              r.status === "normal"
-          )
-          .reduce((sum, r) => sum + Number(r.amount), 0);
+        const daysByYear = new Map();
+        for (const date of datesToApply) {
+          const year = date.slice(0, 4);
+          daysByYear.set(year, (daysByYear.get(year) || 0) + 1);
+        }
 
-        if (currentQuota - currentUsed < totalNeeded) {
-          throw new Error(
-            `額度不足！此假別剩餘額度: ${
-              currentQuota - currentUsed
-            }，但本次需扣除: ${totalNeeded}`
-          );
+        const projectedRecords = [...records];
+        for (const [year, days] of daysByYear) {
+          const available = availableForYear(staff, typeId, year, leaveTypes, projectedRecords);
+          const needed = days * dailyAmount;
+          const remaining = available - usedInYear(records, staffId, typeId, year);
+          if (remaining < needed) {
+            throw new Error(
+              `${year}年額度不足！此假別剩餘額度: ${remaining}，但本次需扣除: ${needed}`
+            );
+          }
+          if (typeId === annualLeave?.id && daysByYear.size > 1) {
+            // 跨年申請先計入前一年的本次用量，再檢查下一年可遞延的額度。
+            projectedRecords.push({
+              staffId,
+              typeId,
+              status: "normal",
+              date: year,
+              amount: needed,
+            });
+          }
         }
 
         for (const dStr of datesToApply) {
-          const month = parseInt(dStr.split("-")[1], 10);
+          const [year, month, day] = dStr.split("-").map(Number);
 
-          if (lockedMonths.includes(month))
-            throw new Error(`${month}月已被管理員鎖定，無法新增休假`);
+          if (isMonthLocked(lockedMonths, year, month))
+            throw new Error(`${year}年${month}月已被管理員鎖定，無法新增休假`);
           if (staff.resignationDate && dStr >= staff.resignationDate)
             throw new Error(`日期 ${dStr} 已超過或等於您的離職日`);
 
@@ -899,8 +973,7 @@ function ApplicationForm({
           );
           if (exist) throw new Error(`日期 ${dStr} 您已經有排過假了`);
 
-          const dayStr = dStr.split("-")[2];
-          const dateLabel = `${month}月${parseInt(dayStr, 10)}日`;
+          const dateLabel = `${month}月${day}日`;
           const isNewRule = dStr >= NEW_PAIXIU_RULE_START;
 
           if (isPaiXiu && isNewRule) {
@@ -944,7 +1017,7 @@ function ApplicationForm({
             }
 
             // 每週最多排休 1 天：可拆成一個上午＋一個下午，同時段不可重複
-            const weekNum = getWeekNumber(dStr);
+            const weekKey = getISOWeekKey(dStr);
             const weekPaiXiu = [
               ...records
                 .filter((r) => {
@@ -954,11 +1027,11 @@ function ApplicationForm({
                     (t) => t.id === r.typeId
                   )?.name;
                   if (rTypeName !== "排休") return false;
-                  return getWeekNumber(r.date) === weekNum;
+                  return getISOWeekKey(r.date) === weekKey;
                 })
                 .map((r) => ({ date: r.date, period: getPeriod(r) })),
               ...datesToApply
-                .filter((d) => getWeekNumber(d) === weekNum && d < dStr)
+                .filter((d) => getISOWeekKey(d) === weekKey && d < dStr)
                 .map((d) => ({ date: d, period: reqPeriod })),
             ];
             const weekConflict = weekPaiXiu.find((w) =>
@@ -989,13 +1062,13 @@ function ApplicationForm({
                   return false;
                 return (
                   getDayOfWeek(r.date) === 6 &&
-                  parseInt(r.date.split("-")[1], 10) === month
+                  isDateInMonth(r.date, year, month)
                 );
               });
               const batchSat = datesToApply.filter(
                 (d) =>
                   getDayOfWeek(d) === 6 &&
-                  parseInt(d.split("-")[1], 10) === month &&
+                  isDateInMonth(d, year, month) &&
                   d < dStr
               );
               if (satExisting.length + batchSat.length >= 1) {
@@ -1096,20 +1169,20 @@ function ApplicationForm({
           >
             <option value="">-- 請選擇 --</option>
             {availableTypes.map((t) => {
-              const quota =
-                staffList.find((s) => s.id === staffId)?.quotas?.[t.id] || 0;
-              const used = records
-                .filter(
-                  (r) =>
-                    r.staffId === staffId &&
-                    r.typeId === t.id &&
-                    r.status === "normal"
-                )
-                .reduce((sum, r) => sum + Number(r.amount), 0);
-              const remain = isAdmin ? "無限制" : quota - used;
+              const unit = t.unit === "hour" ? "小時" : "天";
+              const available = availableForYear(selectedStaff, t.id, quotaYear, leaveTypes, records);
+              const used = usedInYear(records, staffId, t.id, quotaYear);
+              const remain = isAdmin ? "無限制" : available - used;
+              const carryRemaining = !isAdmin && t.id === annualLeave?.id && quotaYear > MIN_YEAR
+                ? Math.max(0, annualLeaveCarryIn(selectedStaff, leaveTypes, records, quotaYear) - used)
+                : 0;
+              const carryLabel = carryRemaining > 0
+                ? `，含 ${quotaYear - 1} 遞延 ${carryRemaining} ${unit}`
+                : "";
               return (
                 <option key={t.id} value={t.id}>
-                  {t.name} (剩餘: {remain} {t.unit === "hour" ? "小時" : "天"})
+                  {t.name} (剩餘: {remain} {unit}{carryLabel ? `（${quotaYear}年）${carryLabel}` : ""})
+                  {!isAdmin && !carryLabel && `（${quotaYear}年）`}
                 </option>
               );
             })}
@@ -1175,8 +1248,8 @@ function ApplicationForm({
             <input
               type="date"
               required
-              min={`${YEAR}-01-01`}
-              max={`${YEAR}-12-31`}
+              min={`${MIN_YEAR}-01-01`}
+              max={`${MAX_YEAR}-12-31`}
               className="w-full border border-slate-300 rounded p-2 bg-slate-50"
               value={startDate}
               onChange={handleStartDateChange}
@@ -1189,8 +1262,8 @@ function ApplicationForm({
             <input
               type="date"
               required
-              min={startDate || `${YEAR}-01-01`}
-              max={`${YEAR}-12-31`}
+              min={startDate || `${MIN_YEAR}-01-01`}
+              max={`${MAX_YEAR}-12-31`}
               className="w-full border border-slate-300 rounded p-2 bg-slate-50"
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
@@ -1311,6 +1384,7 @@ function AdminPanel({
           <AdminStaff
             staffList={staffList}
             leaveTypes={leaveTypes}
+            records={records}
             appId={appId}
             db={db}
           />
@@ -1389,15 +1463,22 @@ function AdminAnnouncement({ settings, appId, db }) {
   );
 }
 
-function AdminStaff({ staffList, leaveTypes, appId, db }) {
+function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
   const [editingId, setEditingId] = useState(null);
   const [formData, setFormData] = useState({});
+  const [quotaYear, setQuotaYear] = useState(2026);
+  const [annualQuotasEdited, setAnnualQuotasEdited] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [csvData, setCsvData] = useState("");
   const [modalMsg, setModalMsg] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
 
+  const annualLeave = leaveTypes.find((type) => type.name === "特休");
+  const annualLeaveUnit = annualLeave?.unit === "hour" ? "小時" : "天";
+
   const handleEdit = (staff) => {
+    setQuotaYear(2026);
+    setAnnualQuotasEdited(false);
     setEditingId(staff ? staff.id : "new");
     setFormData(
       staff
@@ -1414,17 +1495,39 @@ function AdminStaff({ staffList, leaveTypes, appId, db }) {
     );
   };
 
+  const handleQuotaChange = (typeId, value) => {
+    if (quotaYear === 2026) {
+      setFormData((prev) => ({
+        ...prev,
+        quotas: { ...prev.quotas, [typeId]: value },
+      }));
+      return;
+    }
+
+    setAnnualQuotasEdited(true);
+    setFormData((prev) => ({
+      ...prev,
+      quotaByYear: {
+        ...prev.quotaByYear,
+        [quotaYear]: { ...prev.quotaByYear?.[quotaYear], [typeId]: value },
+      },
+    }));
+  };
+
   const handleSave = async () => {
+    const staffData = { ...formData };
+    if (!annualQuotasEdited) delete staffData.quotaByYear;
+
     try {
       if (editingId === "new") {
         await setDoc(
           doc(collection(db, "artifacts", appId, "public", "data", "staff")),
-          formData
+          staffData
         );
       } else {
         await updateDoc(
           doc(db, "artifacts", appId, "public", "data", "staff", editingId),
-          formData
+          staffData
         );
       }
       setEditingId(null);
@@ -1581,9 +1684,29 @@ function AdminStaff({ staffList, leaveTypes, appId, db }) {
           </div>
         </div>
 
-        <h4 className="font-bold border-b pb-2 mb-4 text-slate-700">
-          各假別額度 (未設定則預設為0)
-        </h4>
+        <div className="flex items-center justify-between gap-3 border-b pb-2 mb-4 text-slate-700">
+          <h4 className="font-bold">
+            各假別額度{quotaYear === 2026 && " (未設定則預設為0)"}
+          </h4>
+          <label className="flex items-center gap-2 text-sm">
+            額度年份
+            <select
+              className="border p-1.5 rounded bg-slate-50"
+              value={quotaYear}
+              onChange={(e) => setQuotaYear(Number(e.target.value))}
+            >
+              {Array.from({ length: MAX_YEAR - MIN_YEAR + 1 }, (_, i) => MIN_YEAR + i).map(
+                (year) => <option key={year} value={year}>{year} 年</option>
+              )}
+            </select>
+          </label>
+        </div>
+        {quotaYear !== 2026 &&
+          leaveTypes.some((type) => formData.quotaByYear?.[quotaYear]?.[type.id] == null) && (
+            <p className="mb-4 text-sm text-slate-600">
+              尚未設定 {quotaYear} 年額度的假別，目前沿用現有額度。
+            </p>
+          )}
         <div className="grid grid-cols-3 md:grid-cols-5 gap-3 mb-8">
           {leaveTypes.map((type) => (
             <div
@@ -1597,17 +1720,18 @@ function AdminStaff({ staffList, leaveTypes, appId, db }) {
                 type="number"
                 min="0"
                 className="w-full border border-slate-300 p-1.5 rounded text-sm focus:ring-1"
-                value={formData.quotas?.[type.id] || ""}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    quotas: {
-                      ...formData.quotas,
-                      [type.id]: Number(e.target.value),
-                    },
-                  })
+                value={
+                  quotaYear === 2026
+                    ? formData.quotas?.[type.id] || ""
+                    : quotaForYear(formData, type.id, quotaYear)
                 }
+                onChange={(e) => handleQuotaChange(type.id, Number(e.target.value))}
               />
+              {quotaYear === 2027 && type.id === annualLeave?.id && (
+                <p className="mt-1.5 text-xs text-slate-600">
+                  2026 遞延 {annualLeaveCarryIn(formData, leaveTypes, records, quotaYear)} {annualLeaveUnit}
+                </p>
+              )}
             </div>
           ))}
         </div>
@@ -1698,6 +1822,7 @@ function AdminStaff({ staffList, leaveTypes, appId, db }) {
               <th className="p-4">組別</th>
               <th className="p-4">代理人</th>
               <th className="p-4">離職日</th>
+              <th className="p-4">2026 未休特休（將遞延到 2027）</th>
               <th className="p-4 text-center">操作</th>
             </tr>
           </thead>
@@ -1722,6 +1847,14 @@ function AdminStaff({ staffList, leaveTypes, appId, db }) {
                 </td>
                 <td className="p-4 text-red-600 font-medium">
                   {s.resignationDate || "-"}
+                </td>
+                <td className="p-4 text-slate-600">
+                  {annualLeave ? `${annualLeaveCarryIn(s, leaveTypes, records, 2027)} ${annualLeaveUnit}` : "-"}
+                  {annualLeave && s.quotaByYear?.[2027]?.[annualLeave.id] != null && (
+                    <div className="text-xs">
+                      2027 特休額度 {quotaForYear(s, annualLeave.id, 2027)} {annualLeaveUnit}
+                    </div>
+                  )}
                 </td>
                 <td className="p-4 flex gap-2 justify-center">
                   <button
@@ -2316,15 +2449,31 @@ function AdminRecords({ records, staffList, leaveTypes, appId, db }) {
   );
 }
 
+function YearSelect({ value, onChange }) {
+  return (
+    <select
+      aria-label="選擇年份"
+      className="border border-slate-300 p-2 rounded-lg bg-slate-50 font-bold text-blue-700 focus:ring-2 outline-none"
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+    >
+      {Array.from({ length: MAX_YEAR - MIN_YEAR + 1 }, (_, i) => MIN_YEAR + i).map(
+        (year) => <option key={year} value={year}>{year} 年</option>
+      )}
+    </select>
+  );
+}
+
 function AdminStats({ records, staffList, leaveTypes }) {
-  const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
+  const [selectedYear, setSelectedYear] = useState(DEFAULT_YEAR);
+  const [selectedMonth, setSelectedMonth] = useState(DEFAULT_MONTH);
 
   const stats = staffList.map((staff) => {
     const staffRecs = records.filter(
       (r) =>
         r.staffId === staff.id &&
         r.status === "normal" &&
-        parseInt(r.date.split("-")[1], 10) === selectedMonth
+        isDateInMonth(r.date, selectedYear, selectedMonth)
     );
 
     const totals = {};
@@ -2355,7 +2504,7 @@ function AdminStats({ records, staffList, leaveTypes }) {
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `${YEAR}年${selectedMonth}月_休假統計.csv`);
+    link.setAttribute("download", `${selectedYear}年${selectedMonth}月_休假統計.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -2363,12 +2512,13 @@ function AdminStats({ records, staffList, leaveTypes }) {
 
   return (
     <div>
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex flex-wrap gap-2 justify-between items-center mb-6">
         <h2 className="text-xl font-bold text-slate-800">月度統計</h2>
-        <div className="flex gap-4 items-center bg-white p-2 rounded-xl shadow-sm border border-slate-200">
-          <span className="font-bold text-slate-600 pl-2">選擇月份:</span>
+        <div className="flex flex-wrap gap-2 sm:gap-4 items-center bg-white p-2 rounded-xl shadow-sm border border-slate-200">
+          <YearSelect value={selectedYear} onChange={setSelectedYear} />
           <select
             className="border border-slate-300 p-2 rounded-lg bg-slate-50 font-bold text-blue-700 focus:ring-2 outline-none"
+            aria-label="選擇月份"
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(Number(e.target.value))}
           >
@@ -2434,11 +2584,13 @@ function AdminStats({ records, staffList, leaveTypes }) {
 
 function AdminLock({ settings, appId, db }) {
   const lockedMonths = settings.lockedMonths || [];
+  const [selectedYear, setSelectedYear] = useState(DEFAULT_YEAR);
 
   // Custom Modal States replacing prompt()
   const [targetMonth, setTargetMonth] = useState(null);
   const [pwdInput, setPwdInput] = useState("");
   const [pwdError, setPwdError] = useState("");
+  const targetIsLocked = targetMonth && isMonthLocked(lockedMonths, selectedYear, targetMonth);
 
   const openLockModal = (month) => {
     setTargetMonth(month);
@@ -2452,19 +2604,20 @@ function AdminLock({ settings, appId, db }) {
       return;
     }
 
-    let newLocked = [...lockedMonths];
-    if (newLocked.includes(targetMonth)) {
-      newLocked = newLocked.filter((m) => m !== targetMonth); // 解鎖
-    } else {
-      newLocked.push(targetMonth); // 鎖定
-    }
-
+    const targetKey = monthKey(selectedYear, targetMonth);
+    const settingsRef = doc(db, "artifacts", appId, "public", "data", "settings", "main");
     try {
-      await setDoc(
-        doc(db, "artifacts", appId, "public", "data", "settings", "main"),
-        { lockedMonths: newLocked },
-        { merge: true }
-      );
+      await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(settingsRef);
+        const latestLocked = snapshot.data()?.lockedMonths || [];
+        const updatedLocks = new Set(latestLocked.map(normalizeLockedMonth));
+        if (targetIsLocked) {
+          updatedLocks.delete(targetKey);
+        } else {
+          updatedLocks.add(targetKey);
+        }
+        transaction.set(settingsRef, { lockedMonths: [...updatedLocks] }, { merge: true });
+      });
       setTargetMonth(null);
     } catch (e) {
       setPwdError("資料庫更新失敗: " + e.message);
@@ -2473,7 +2626,10 @@ function AdminLock({ settings, appId, db }) {
 
   return (
     <div>
-      <h2 className="text-xl font-bold mb-4 text-slate-800">鎖定月份</h2>
+      <div className="flex justify-between items-center mb-4">
+        <h2 className="text-xl font-bold text-slate-800">鎖定月份</h2>
+        <YearSelect value={selectedYear} onChange={setSelectedYear} />
+      </div>
       <div className="bg-blue-50 border-l-4 border-blue-500 p-4 rounded mb-8 shadow-sm">
         <p className="text-blue-900 font-medium flex items-center gap-2">
           <Info className="w-5 h-5" />{" "}
@@ -2483,7 +2639,7 @@ function AdminLock({ settings, appId, db }) {
 
       <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-5">
         {Array.from({ length: 12 }, (_, i) => i + 1).map((month) => {
-          const isLocked = lockedMonths.includes(month);
+          const isLocked = isMonthLocked(lockedMonths, selectedYear, month);
           return (
             <div
               key={month}
@@ -2528,14 +2684,14 @@ function AdminLock({ settings, appId, db }) {
         <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-xl flex items-center justify-center z-[99999] p-4">
           <div className="bg-white p-8 rounded-3xl shadow-2xl w-full max-w-sm transform transition-all border-t-8 border-blue-500">
             <h3 className="text-xl font-black mb-6 text-slate-800 flex items-center gap-2">
-              {lockedMonths.includes(targetMonth) ? (
+              {targetIsLocked ? (
                 <Unlock className="w-6 h-6 text-green-500" />
               ) : (
                 <Lock className="w-6 h-6 text-red-500" />
               )}
-              {lockedMonths.includes(targetMonth)
-                ? `解除鎖定 ${targetMonth} 月`
-                : `鎖定 ${targetMonth} 月`}
+              {targetIsLocked
+                ? `解除鎖定 ${selectedYear} 年 ${targetMonth} 月`
+                : `鎖定 ${selectedYear} 年 ${targetMonth} 月`}
             </h3>
             <p className="text-sm text-slate-500 mb-4 font-bold bg-slate-50 p-2 rounded">
               請輸入授權密碼以變更狀態：
