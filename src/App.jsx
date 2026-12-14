@@ -423,6 +423,7 @@ export default function App() {
             <div className="xl:col-span-1">
               <ApplicationForm
                 calendarYear={currentMonth.year}
+                calendarMonth={currentMonth.month}
                 staffList={staffList}
                 leaveTypes={leaveTypes}
                 records={records}
@@ -811,29 +812,88 @@ function usedInYear(records, staffId, typeId, year) {
     .reduce((sum, r) => sum + Number(r.amount), 0);
 }
 
-function annualLeaveCarryIn(staff, leaveTypes, records, year) {
-  if (year <= MIN_YEAR || !staff) return 0;
-  const annualLeave = leaveTypes.find((type) => type.name === "特休");
-  if (!annualLeave) return 0;
-
-  let carryIn = 0;
-  for (let previousYear = MIN_YEAR; previousYear < year; previousYear++) {
-    const quota = Number(quotaForYear(staff, annualLeave.id, previousYear));
-    const used = usedInYear(records, staff.id, annualLeave.id, previousYear);
-    carryIn = Math.max(0, quota + carryIn - used);
-  }
-  return carryIn;
+function inAnnualLeaveCarryPeriod(date, year) {
+  return date.length === 10 && date <= `${year}-03-31`;
 }
 
-function availableForYear(staff, typeId, year, leaveTypes, records) {
-  const quota = quotaForYear(staff, typeId, year);
+function annualLeaveLedger(staff, leaveTypes, records, year) {
   const annualLeave = leaveTypes.find((type) => type.name === "特休");
-  if (year <= MIN_YEAR || typeId !== annualLeave?.id) return quota;
-  return Number(quota) + annualLeaveCarryIn(staff, leaveTypes, records, year);
+  const annualRecords = records.filter(
+    (r) => staff && annualLeave &&
+      r.staffId === staff.id && r.typeId === annualLeave.id && r.status === "normal"
+  );
+
+  let carryIn = 0;
+  let ledger;
+  for (let ledgerYear = Math.min(MIN_YEAR, year); ledgerYear <= year; ledgerYear++) {
+    const quota = Number(quotaForYear(staff, annualLeave?.id, ledgerYear));
+    let carryLeft = carryIn;
+    let currentUsed = 0;
+    for (const record of annualRecords) {
+      if (record.date?.slice(0, 4) !== String(ledgerYear)) continue;
+      const amount = Number(record.amount);
+      const fromCarry = carryLeft > 0 && inAnnualLeaveCarryPeriod(record.date, ledgerYear)
+        ? Math.min(amount, carryLeft)
+        : 0;
+      carryLeft -= fromCarry;
+      currentUsed += amount - fromCarry;
+    }
+    const currentRemaining = quota - currentUsed;
+    ledger = {
+      quota,
+      carryIn,
+      carryUsed: carryIn - carryLeft,
+      carryLeft,
+      currentUsed,
+      currentRemaining,
+    };
+    carryIn = Math.max(0, currentRemaining);
+  }
+  return ledger;
+}
+
+function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply, dailyAmount) {
+  const isAnnualLeave = leaveTypes.find((type) => type.name === "特休")?.id === typeId;
+  const datesByPeriod = new Map();
+  for (const date of [...datesToApply].sort()) {
+    const year = Number(date.slice(0, 4));
+    const canUseCarry = isAnnualLeave && year > MIN_YEAR && inAnnualLeaveCarryPeriod(date, year);
+    const key = canUseCarry ? `${year}-03-31` : String(year);
+    if (!datesByPeriod.has(key)) datesByPeriod.set(key, { year, canUseCarry, dates: [] });
+    datesByPeriod.get(key).dates.push(date);
+  }
+
+  const projectedRecords = [...records];
+  for (const { year, canUseCarry, dates } of datesByPeriod.values()) {
+    let remaining;
+    if (isAnnualLeave) {
+      const ledger = annualLeaveLedger(staff, leaveTypes, projectedRecords, year);
+      remaining = ledger.currentRemaining + (canUseCarry ? ledger.carryLeft : 0);
+    } else {
+      remaining = quotaForYear(staff, typeId, year) - usedInYear(records, staff.id, typeId, year);
+    }
+    const needed = dates.length * dailyAmount;
+    if (remaining < needed) {
+      throw new Error(
+        `${year}年額度不足！此假別剩餘額度: ${remaining}，但本次需扣除: ${needed}`
+      );
+    }
+    if (isAnnualLeave) {
+      for (const date of dates) {
+        projectedRecords.push({ staffId: staff.id, typeId, status: "normal", date, amount: dailyAmount });
+      }
+    }
+  }
+}
+
+function formatAnnualLeaveCarry(ledger, unit, usedLabel) {
+  const { carryIn, carryUsed, carryLeft } = ledger;
+  return `遞延 ${carryIn} ${unit}、${usedLabel} ${carryUsed} ${unit}、3/31 到期 ${carryLeft} ${unit}`;
 }
 
 function ApplicationForm({
   calendarYear,
+  calendarMonth,
   staffList,
   leaveTypes,
   records,
@@ -865,17 +925,32 @@ function ApplicationForm({
   const selectedStaff = staffList.find((s) => s.id === staffId);
   const annualLeave = leaveTypes.find((type) => type.name === "特休");
 
-  // Available types logic based on quota
-  const availableTypes = useMemo(() => {
-    if (!staffId || !selectedStaff) return [];
+  const canUseCarry = startDate
+    ? inAnnualLeaveCarryPeriod(startDate, quotaYear)
+    : calendarMonth <= 3;
 
-    return leaveTypes.filter((type) => {
-      if (isAdmin) return true; // Admin ignores quotas
-      const available = availableForYear(selectedStaff, type.id, quotaYear, leaveTypes, records);
-      const used = usedInYear(records, staffId, type.id, quotaYear);
-      return available - used > 0;
-    });
-  }, [staffId, selectedStaff, leaveTypes, records, isAdmin, quotaYear]);
+  const availableTypes = useMemo(() => {
+    if (!selectedStaff) return [];
+
+    const options = [];
+    for (const type of leaveTypes) {
+      let remaining = "無限制";
+      let carryRemaining = 0;
+      if (!isAdmin) {
+        if (type.id === annualLeave?.id) {
+          const ledger = annualLeaveLedger(selectedStaff, leaveTypes, records, quotaYear);
+          carryRemaining = canUseCarry ? ledger.carryLeft : 0;
+          remaining = ledger.currentRemaining + carryRemaining;
+        } else {
+          remaining = quotaForYear(selectedStaff, type.id, quotaYear)
+            - usedInYear(records, staffId, type.id, quotaYear);
+        }
+        if (!(remaining > 0)) continue;
+      }
+      options.push({ type, remaining, carryRemaining });
+    }
+    return options;
+  }, [staffId, selectedStaff, leaveTypes, records, isAdmin, quotaYear, annualLeave, canUseCarry]);
 
   const handleStartDateChange = (e) => {
     const val = e.target.value;
@@ -923,33 +998,7 @@ function ApplicationForm({
         throw new Error("所選區間皆為假日，無須請假");
 
       if (!isAdmin) {
-        const daysByYear = new Map();
-        for (const date of datesToApply) {
-          const year = date.slice(0, 4);
-          daysByYear.set(year, (daysByYear.get(year) || 0) + 1);
-        }
-
-        const projectedRecords = [...records];
-        for (const [year, days] of daysByYear) {
-          const available = availableForYear(staff, typeId, year, leaveTypes, projectedRecords);
-          const needed = days * dailyAmount;
-          const remaining = available - usedInYear(records, staffId, typeId, year);
-          if (remaining < needed) {
-            throw new Error(
-              `${year}年額度不足！此假別剩餘額度: ${remaining}，但本次需扣除: ${needed}`
-            );
-          }
-          if (typeId === annualLeave?.id && daysByYear.size > 1) {
-            // 跨年申請先計入前一年的本次用量，再檢查下一年可遞延的額度。
-            projectedRecords.push({
-              staffId,
-              typeId,
-              status: "normal",
-              date: year,
-              amount: needed,
-            });
-          }
-        }
+        checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply, dailyAmount);
 
         for (const dStr of datesToApply) {
           const [year, month, day] = dStr.split("-").map(Number);
@@ -1168,20 +1217,14 @@ function ApplicationForm({
             disabled={!staffId}
           >
             <option value="">-- 請選擇 --</option>
-            {availableTypes.map((t) => {
+            {availableTypes.map(({ type: t, remaining, carryRemaining }) => {
               const unit = t.unit === "hour" ? "小時" : "天";
-              const available = availableForYear(selectedStaff, t.id, quotaYear, leaveTypes, records);
-              const used = usedInYear(records, staffId, t.id, quotaYear);
-              const remain = isAdmin ? "無限制" : available - used;
-              const carryRemaining = !isAdmin && t.id === annualLeave?.id && quotaYear > MIN_YEAR
-                ? Math.max(0, annualLeaveCarryIn(selectedStaff, leaveTypes, records, quotaYear) - used)
-                : 0;
               const carryLabel = carryRemaining > 0
-                ? `，含 ${quotaYear - 1} 遞延 ${carryRemaining} ${unit}`
+                ? `，含 ${quotaYear - 1} 遞延 ${carryRemaining} ${unit}，3/31 到期`
                 : "";
               return (
                 <option key={t.id} value={t.id}>
-                  {t.name} (剩餘: {remain} {unit}{carryLabel ? `（${quotaYear}年）${carryLabel}` : ""})
+                  {t.name} (剩餘: {remaining} {unit}{carryLabel ? `（${quotaYear}年）${carryLabel}` : ""})
                   {!isAdmin && !carryLabel && `（${quotaYear}年）`}
                 </option>
               );
@@ -1729,7 +1772,11 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
               />
               {quotaYear === 2027 && type.id === annualLeave?.id && (
                 <p className="mt-1.5 text-xs text-slate-600">
-                  2026 遞延 {annualLeaveCarryIn(formData, leaveTypes, records, quotaYear)} {annualLeaveUnit}
+                  2026 {formatAnnualLeaveCarry(
+                    annualLeaveLedger(formData, leaveTypes, records, quotaYear),
+                    annualLeaveUnit,
+                    "已扣遞延"
+                  )}
                 </p>
               )}
             </div>
@@ -1822,7 +1869,7 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
               <th className="p-4">組別</th>
               <th className="p-4">代理人</th>
               <th className="p-4">離職日</th>
-              <th className="p-4">2026 未休特休（將遞延到 2027）</th>
+              <th className="p-4">2026 遞延特休（2027/3/31 到期）</th>
               <th className="p-4 text-center">操作</th>
             </tr>
           </thead>
@@ -1849,7 +1896,11 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
                   {s.resignationDate || "-"}
                 </td>
                 <td className="p-4 text-slate-600">
-                  {annualLeave ? `${annualLeaveCarryIn(s, leaveTypes, records, 2027)} ${annualLeaveUnit}` : "-"}
+                  {annualLeave ? formatAnnualLeaveCarry(
+                    annualLeaveLedger(s, leaveTypes, records, 2027),
+                    annualLeaveUnit,
+                    "1/1–3/31 已扣遞延"
+                  ) : "-"}
                   {annualLeave && s.quotaByYear?.[2027]?.[annualLeave.id] != null && (
                     <div className="text-xs">
                       2027 特休額度 {quotaForYear(s, annualLeave.id, 2027)} {annualLeaveUnit}
