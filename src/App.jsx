@@ -696,7 +696,7 @@ function Calendar({
                       const displayStrDesktop = isPaiXiu
                         ? `${getStaffName(rec.staffId)}(${paiXiuLabel(rec)})`
                         : `${getStaffName(rec.staffId)}(${typeName}-${
-                            rec.amount
+                            formatAmount(rec.amount)
                           }${unit === "hour" ? "h" : "d"})`;
 
                       // Mobile format: 暱稱(假別) e.g., 小明(特休)
@@ -794,6 +794,21 @@ function Calendar({
 // ==========================================
 // FRONTEND: Application Form
 // ==========================================
+function formatAmount(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? String(Math.round(amount * 10) / 10) : String(value);
+}
+
+const HOURS_ERROR = "每日請假時數請填 0.5 到 8 小時，每次增加 0.5 小時，例如 3.5 或 4.5。";
+
+function parseDailyHours(value) {
+  const hours = Number(value);
+  if (!Number.isInteger(hours * 2) || hours < 0.5 || hours > 8) {
+    throw new Error(HOURS_ERROR);
+  }
+  return hours;
+}
+
 function quotaForYear(staff, typeId, year) {
   const annualQuota =
     String(year) === "2026" ? undefined : staff?.quotaByYear?.[String(year)]?.[typeId];
@@ -875,7 +890,7 @@ function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply,
     const needed = dates.length * dailyAmount;
     if (remaining < needed) {
       throw new Error(
-        `${year}年額度不足！此假別剩餘額度: ${remaining}，但本次需扣除: ${needed}`
+        `${year}年額度不足！此假別剩餘額度: ${formatAmount(remaining)}，但本次需扣除: ${formatAmount(needed)}`
       );
     }
     if (isAnnualLeave) {
@@ -888,7 +903,7 @@ function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply,
 
 function formatAnnualLeaveCarry(ledger, unit, usedLabel) {
   const { carryIn, carryUsed, carryLeft } = ledger;
-  return `遞延 ${carryIn} ${unit}、${usedLabel} ${carryUsed} ${unit}、3/31 到期 ${carryLeft} ${unit}`;
+  return `遞延 ${formatAmount(carryIn)} ${unit}、${usedLabel} ${formatAmount(carryUsed)} ${unit}、3/31 到期 ${formatAmount(carryLeft)} ${unit}`;
 }
 
 function ApplicationForm({
@@ -976,7 +991,7 @@ function ApplicationForm({
         ? reqPeriod === "full"
           ? 1
           : 0.5
-        : Number(hoursPerDay);
+        : parseDailyHours(hoursPerDay);
 
       let current = new Date(startDate);
       const end = new Date(endDate);
@@ -1220,11 +1235,11 @@ function ApplicationForm({
             {availableTypes.map(({ type: t, remaining, carryRemaining }) => {
               const unit = t.unit === "hour" ? "小時" : "天";
               const carryLabel = carryRemaining > 0
-                ? `，含 ${quotaYear - 1} 遞延 ${carryRemaining} ${unit}，3/31 到期`
+                ? `，含 ${quotaYear - 1} 遞延 ${formatAmount(carryRemaining)} ${unit}，3/31 到期`
                 : "";
               return (
                 <option key={t.id} value={t.id}>
-                  {t.name} (剩餘: {remaining} {unit}{carryLabel ? `（${quotaYear}年）${carryLabel}` : ""})
+                  {t.name} (剩餘: {formatAmount(remaining)} {unit}{carryLabel ? `（${quotaYear}年）${carryLabel}` : ""})
                   {!isAdmin && !carryLabel && `（${quotaYear}年）`}
                 </option>
               );
@@ -1269,12 +1284,15 @@ function ApplicationForm({
         {selTypeObj && selTypeObj.name !== "排休" && (
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">
-              每日請假時數 (最小1)
+              每日請假時數 (最小 0.5，半天可填 3.5 或 4.5)
             </label>
             <input
               type="number"
-              min="1"
-              max="24"
+              min="0.5"
+              max="8"
+              step="0.5"
+              onInvalid={(e) => e.currentTarget.setCustomValidity(HOURS_ERROR)}
+              onInput={(e) => e.currentTarget.setCustomValidity("")}
               required
               className="w-full border border-slate-300 rounded p-2 bg-slate-50"
               value={hoursPerDay}
@@ -1762,10 +1780,11 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
               <input
                 type="number"
                 min="0"
+                step="0.5"
                 className="w-full border border-slate-300 p-1.5 rounded text-sm focus:ring-1"
                 value={
                   quotaYear === 2026
-                    ? formData.quotas?.[type.id] || ""
+                    ? formData.quotas?.[type.id] ?? ""
                     : quotaForYear(formData, type.id, quotaYear)
                 }
                 onChange={(e) => handleQuotaChange(type.id, Number(e.target.value))}
@@ -1903,7 +1922,7 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
                   ) : "-"}
                   {annualLeave && s.quotaByYear?.[2027]?.[annualLeave.id] != null && (
                     <div className="text-xs">
-                      2027 特休額度 {quotaForYear(s, annualLeave.id, 2027)} {annualLeaveUnit}
+                      2027 特休額度 {formatAmount(quotaForYear(s, annualLeave.id, 2027))} {annualLeaveUnit}
                     </div>
                   )}
                 </td>
@@ -2244,7 +2263,7 @@ function AdminRecords({ records, staffList, leaveTypes, appId, db }) {
       staffList.find((s) => s.id === r.staffId)?.name || "-",
       r.date,
       leaveTypes.find((t) => t.id === r.typeId)?.name || "-",
-      r.amount,
+      formatAmount(r.amount),
       r.status === "normal" ? "正常" : "已取消",
     ]);
     const csvContent =
@@ -2438,7 +2457,7 @@ function AdminRecords({ records, staffList, leaveTypes, appId, db }) {
                   <td className="p-4">{t?.name}</td>
                   <td className="p-4">
                     <span className="bg-blue-50 text-blue-700 font-bold px-2 py-0.5 rounded">
-                      {r.amount} {t?.unit === "hour" ? "h" : "d"}
+                      {formatAmount(r.amount)} {t?.unit === "hour" ? "h" : "d"}
                       {getPeriod(r) !== "full" &&
                         `（${PERIOD_LABEL[getPeriod(r)]}）`}
                     </span>
@@ -2547,7 +2566,7 @@ function AdminStats({ records, staffList, leaveTypes }) {
     const rows = stats.map((s) => [
       s.name,
       s.group,
-      ...leaveTypes.map((t) => s.totals[t.name] || 0),
+      ...leaveTypes.map((t) => formatAmount(s.totals[t.name] || 0)),
     ]);
     const csvContent =
       "data:text/csv;charset=utf-8,\uFEFF" +
@@ -2617,7 +2636,7 @@ function AdminStats({ records, staffList, leaveTypes }) {
                   <td key={t.id} className="p-4 text-slate-500 text-base">
                     {s.totals[t.name] > 0 ? (
                       <span className="font-black text-blue-600 bg-blue-50 px-3 py-1.5 rounded-lg">
-                        {s.totals[t.name]}
+                        {formatAmount(s.totals[t.name])}
                       </span>
                     ) : (
                       "-"

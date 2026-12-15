@@ -192,6 +192,11 @@ async function fetchAll(db, appId, colName) {
   return snap.docs.map(d => ({ id: d.id, ...d.data() }));
 }
 
+function formatAmount(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? String(Math.round(amount * 10) / 10) : String(value);
+}
+
 function buildMessage(system, todayStr, tomorrowStr, todayRecs, tomorrowRecs, staffMap, typeMap, holidayDates) {
   const todayDow    = WEEKDAYS[getDow(todayStr)];
   const tomorrowDow = WEEKDAYS[getDow(tomorrowStr)];
@@ -206,7 +211,7 @@ function buildMessage(system, todayStr, tomorrowStr, todayRecs, tomorrowRecs, st
       const half = { am: '-上午', pm: '-下午' }[r.period] || '';
       return `• ${name}（排休${half}）`;
     }
-    return `• ${name}（${type}-${r.amount}${unit === 'hour' ? 'h' : '天'}）`;
+    return `• ${name}（${type}-${formatAmount(r.amount)}${unit === 'hour' ? 'h' : '天'}）`;
   }).join('\n');
 
   let msg = `📅 ${todayLabel} ${system.name}\n`;
