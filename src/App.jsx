@@ -66,8 +66,64 @@ const MIN_YEAR = 2026;
 const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
 const TAIPEI_YEAR = taipeiNow.getUTCFullYear();
 const MAX_YEAR = Math.max(2027, TAIPEI_YEAR);
-const DEFAULT_YEAR = Math.max(MIN_YEAR, TAIPEI_YEAR);
-const DEFAULT_MONTH = TAIPEI_YEAR < MIN_YEAR ? 1 : taipeiNow.getUTCMonth() + 1;
+// 年份顯示規則（依台北日期自動切換，不需手動）：
+// 員工看得到「今年」與「已開放的明年」；過了的年份員工看不到，後台仍可查看以做特休核對。
+// 明年已開放時，預設顯示明年（例如 2026 年底預設顯示 2027 年）。
+const NEXT_YEAR_OPEN = MAX_YEAR >= TAIPEI_YEAR + 1;
+const DEFAULT_YEAR = NEXT_YEAR_OPEN
+  ? TAIPEI_YEAR + 1
+  : Math.max(MIN_YEAR, TAIPEI_YEAR);
+const DEFAULT_MONTH =
+  TAIPEI_YEAR < MIN_YEAR || DEFAULT_YEAR > TAIPEI_YEAR
+    ? 1
+    : taipeiNow.getUTCMonth() + 1;
+const employeeMinYear = () => Math.max(MIN_YEAR, TAIPEI_YEAR);
+const minYearFor = (isAdmin) => (isAdmin ? MIN_YEAR : employeeMinYear());
+const selectableYears = (isAdmin) => {
+  const start = minYearFor(isAdmin);
+  return Array.from({ length: Math.max(0, MAX_YEAR - start + 1) }, (_, i) => start + i);
+};
+
+// 排休天數自動計算：每週可排休 1 天。
+// 週的定義比照南陽「服務廠出勤日曆表」：週日～週六為一週；跨月的週，休假天數格合併，
+// 歸在合併格中心所在的月份（等同於：整週在同一月就歸該月；跨月時，前一月天數較多歸前一月，否則歸後一月）。
+// 跨年的週歸在 1 月所在的年度（例：2026/12/27～2027/1/2 歸 2027 年 1 月）。
+const DAY_MS = 86400000;
+const utcDate = (y, m, d) => new Date(Date.UTC(y, m - 1, d));
+const addDaysUTC = (d, n) => new Date(d.getTime() + n * DAY_MS);
+function paiXiuWeeksOfYear(year) {
+  const jan1 = utcDate(year, 1, 1);
+  let sunday = addDaysUTC(jan1, -jan1.getUTCDay()); // 包含 1/1 的那一週的週日
+  const weeks = [];
+  for (;; sunday = addDaysUTC(sunday, 7)) {
+    const saturday = addDaysUTC(sunday, 6);
+    if (saturday.getUTCFullYear() < year) continue;
+    if (sunday.getUTCFullYear() > year) break;
+    let month;
+    if (sunday.getUTCFullYear() < year) {
+      month = 1;
+    } else if (saturday.getUTCFullYear() > year) {
+      month = 12;
+    } else if (sunday.getUTCMonth() === saturday.getUTCMonth()) {
+      month = sunday.getUTCMonth() + 1;
+    } else {
+      // 跨月：前一月佔的天數 = 週日到當月月底的天數
+      const daysInPrev = new Date(Date.UTC(sunday.getUTCFullYear(), sunday.getUTCMonth() + 1, 0)).getUTCDate();
+      const prevCount = daysInPrev - sunday.getUTCDate() + 1;
+      month = prevCount > 7 - prevCount ? sunday.getUTCMonth() + 1 : saturday.getUTCMonth() + 1;
+    }
+    weeks.push({ sunday, saturday, month });
+  }
+  return weeks;
+}
+function paiXiuDaysByMonth(year) {
+  const counts = Array(12).fill(0);
+  for (const w of paiXiuWeeksOfYear(year)) counts[w.month - 1] += 1;
+  return counts;
+}
+function paiXiuDaysInYear(year) {
+  return paiXiuWeeksOfYear(year).length;
+}
 
 const monthKey = (year, month) => `${year}-${String(month).padStart(2, "0")}`;
 const isDateInMonth = (date, year, month) => {
@@ -511,7 +567,7 @@ function Calendar({
     setMonth(({ year, month }) => {
       const next = new Date(year, month - 1 + offset, 1);
       const nextYear = next.getFullYear();
-      if (nextYear < MIN_YEAR || nextYear > MAX_YEAR) return { year, month };
+      if (nextYear < minYearFor(isAdmin) || nextYear > MAX_YEAR) return { year, month };
       return { year: nextYear, month: next.getMonth() + 1 };
     });
   };
@@ -563,6 +619,12 @@ function Calendar({
   const getTypeUnit = (id) =>
     leaveTypes.find((t) => t.id === id)?.unit || "day";
 
+  const minNavYear = minYearFor(isAdmin);
+  useEffect(() => {
+    // 員工若停在已過去的年份（例如跨年後仍開著舊年份），自動回到可看的年份
+    if (year < minNavYear) setMonth({ year: Math.max(minNavYear, DEFAULT_YEAR), month: 1 });
+  }, [year, minNavYear, setMonth]);
+
   // Generate Grid
   const grid = [];
   for (let i = 0; i < firstDay; i++) grid.push(null);
@@ -586,7 +648,7 @@ function Calendar({
         <button
           onClick={() => moveMonth(-1)}
           className={`btn-icon ${
-            year === MIN_YEAR && month === 1 ? "invisible" : "hover:bg-slate-100"
+            year <= minNavYear && month === 1 ? "invisible" : "hover:bg-slate-100"
           }`}
         >
           <ChevronLeft /> 上個月
@@ -809,7 +871,11 @@ function parseDailyHours(value) {
   return hours;
 }
 
-function quotaForYear(staff, typeId, year) {
+function quotaForYear(staff, typeId, year, leaveTypes) {
+  // 排休：每年天數 = 當年週數（每週 1 天），自動計算，不看手動設定的額度
+  if (leaveTypes?.find((t) => t.id === typeId)?.name === "排休") {
+    return paiXiuDaysInYear(Number(year));
+  }
   const annualQuota =
     String(year) === "2026" ? undefined : staff?.quotaByYear?.[String(year)]?.[typeId];
   return annualQuota ?? (staff?.quotas?.[typeId] || 0);
@@ -879,13 +945,16 @@ function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply,
   }
 
   const projectedRecords = [...records];
+  const isPaiXiuType = leaveTypes.find((type) => type.name === "排休")?.id === typeId;
   for (const { year, canUseCarry, dates } of datesByPeriod.values()) {
     let remaining;
     if (isAnnualLeave) {
       const ledger = annualLeaveLedger(staff, leaveTypes, projectedRecords, year);
       remaining = ledger.currentRemaining + (canUseCarry ? ledger.carryLeft : 0);
     } else {
-      remaining = quotaForYear(staff, typeId, year) - usedInYear(records, staff.id, typeId, year);
+      remaining =
+        quotaForYear(staff, typeId, year, leaveTypes) -
+        usedInYear(projectedRecords, staff.id, typeId, year);
     }
     const needed = dates.length * dailyAmount;
     if (remaining < needed) {
@@ -893,7 +962,7 @@ function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply,
         `${year}年額度不足！此假別剩餘額度: ${formatAmount(remaining)}，但本次需扣除: ${formatAmount(needed)}`
       );
     }
-    if (isAnnualLeave) {
+    if (isAnnualLeave || isPaiXiuType) {
       for (const date of dates) {
         projectedRecords.push({ staffId: staff.id, typeId, status: "normal", date, amount: dailyAmount });
       }
@@ -904,6 +973,46 @@ function checkApplicationQuota(staff, typeId, leaveTypes, records, datesToApply,
 function formatAnnualLeaveCarry(ledger, unit, usedLabel) {
   const { carryIn, carryUsed, carryLeft } = ledger;
   return `遞延 ${formatAmount(carryIn)} ${unit}、${usedLabel} ${formatAmount(carryUsed)} ${unit}、3/31 到期 ${formatAmount(carryLeft)} ${unit}`;
+}
+
+// 排休天數：系統依「每週 1 天」自動算出每月與全年天數
+function PaiXiuQuotaSummary({ staff, records, leaveTypes, year }) {
+  const paiXiu = leaveTypes.find((t) => t.name === "排休");
+  if (!paiXiu || !staff) return null;
+  const months = paiXiuDaysByMonth(year);
+  const total = months.reduce((a, b) => a + b, 0);
+  const mine = records.filter(
+    (r) =>
+      r.staffId === staff.id &&
+      r.typeId === paiXiu.id &&
+      r.status === "normal" &&
+      r.date?.slice(0, 4) === String(year)
+  );
+  const usedYear = mine.reduce((sum, r) => sum + Number(r.amount), 0);
+  const usedMonth = Array(12).fill(0);
+  for (const r of mine) usedMonth[Number(r.date.slice(5, 7)) - 1] += Number(r.amount);
+  return (
+    <div className="mt-2 p-2 bg-white border border-slate-200 rounded text-xs text-slate-700">
+      <p className="font-bold mb-1">
+        {year} 年排休天數（每週 1 天，系統自動計算）：全年 {total} 天，已用{" "}
+        {formatAmount(usedYear)} 天，剩 {formatAmount(total - usedYear)} 天
+      </p>
+      <div className="grid grid-cols-4 sm:grid-cols-6 gap-1">
+        {months.map((count, i) => (
+          <div key={i} className="bg-slate-50 rounded px-1 py-0.5 text-center">
+            <div className="font-bold">{i + 1} 月</div>
+            <div>{count} 天</div>
+            {usedMonth[i] > 0 && (
+              <div className="text-slate-500">已用 {formatAmount(usedMonth[i])}</div>
+            )}
+          </div>
+        ))}
+      </div>
+      <p className="mt-1 text-slate-500">
+        每月天數＝該月的週數（週日～週六為一週，比照南陽出勤日曆表）；每月天數僅供參考，全年合計為上限。
+      </p>
+    </div>
+  );
 }
 
 function ApplicationForm({
@@ -957,7 +1066,7 @@ function ApplicationForm({
           carryRemaining = canUseCarry ? ledger.carryLeft : 0;
           remaining = ledger.currentRemaining + carryRemaining;
         } else {
-          remaining = quotaForYear(selectedStaff, type.id, quotaYear)
+          remaining = quotaForYear(selectedStaff, type.id, quotaYear, leaveTypes)
             - usedInYear(records, staffId, type.id, quotaYear);
         }
         if (!(remaining > 0)) continue;
@@ -1020,6 +1129,8 @@ function ApplicationForm({
 
           if (isMonthLocked(lockedMonths, year, month))
             throw new Error(`${year}年${month}月已被管理員鎖定，無法新增休假`);
+          if (year < employeeMinYear())
+            throw new Error(`${year} 年已結束，無法再申請 ${year} 年的休假`);
           if (staff.resignationDate && dStr >= staff.resignationDate)
             throw new Error(`日期 ${dStr} 已超過或等於您的離職日`);
 
@@ -1278,6 +1389,7 @@ function ApplicationForm({
             <p className="text-xs text-slate-500 mt-1">
               每週最多排休 1 天，可拆成一個上午＋一個下午；{RULE_PREFIX}排休僅限安排星期二至星期五
             </p>
+            <PaiXiuQuotaSummary staff={selectedStaff} records={records} leaveTypes={leaveTypes} year={quotaYear} />
           </div>
         )}
 
@@ -1309,7 +1421,7 @@ function ApplicationForm({
             <input
               type="date"
               required
-              min={`${MIN_YEAR}-01-01`}
+              min={`${minYearFor(isAdmin)}-01-01`}
               max={`${MAX_YEAR}-12-31`}
               className="w-full border border-slate-300 rounded p-2 bg-slate-50"
               value={startDate}
@@ -1323,7 +1435,7 @@ function ApplicationForm({
             <input
               type="date"
               required
-              min={startDate || `${MIN_YEAR}-01-01`}
+              min={startDate || `${minYearFor(isAdmin)}-01-01`}
               max={`${MAX_YEAR}-12-31`}
               className="w-full border border-slate-300 rounded p-2 bg-slate-50"
               value={endDate}
@@ -1777,6 +1889,12 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
               <label className="block text-xs font-bold mb-1.5 text-slate-600">
                 {type.name} ({type.unit === "hour" ? "時" : "天"})
               </label>
+              {type.name === "排休" ? (
+                <div className="w-full border border-slate-200 bg-slate-100 p-1.5 rounded text-sm text-slate-700">
+                  {paiXiuDaysInYear(quotaYear)} 天
+                  <div className="text-xs text-slate-500">每週 1 天，自動計算</div>
+                </div>
+              ) : (
               <input
                 type="number"
                 min="0"
@@ -1789,6 +1907,14 @@ function AdminStaff({ staffList, leaveTypes, records, appId, db }) {
                 }
                 onChange={(e) => handleQuotaChange(type.id, Number(e.target.value))}
               />
+              )}
+              {type.name === "排休" && (
+                <p className="mt-1 text-xs text-slate-500">
+                  {paiXiuDaysByMonth(quotaYear)
+                    .map((c, i) => `${i + 1}月${c}`)
+                    .join("、")}
+                </p>
+              )}
               {quotaYear === 2027 && type.id === annualLeave?.id && (
                 <p className="mt-1.5 text-xs text-slate-600">
                   2026 {formatAnnualLeaveCarry(
@@ -2519,7 +2645,7 @@ function AdminRecords({ records, staffList, leaveTypes, appId, db }) {
   );
 }
 
-function YearSelect({ value, onChange }) {
+function YearSelect({ value, onChange, isAdmin = true }) {
   return (
     <select
       aria-label="選擇年份"
@@ -2527,7 +2653,7 @@ function YearSelect({ value, onChange }) {
       value={value}
       onChange={(e) => onChange(Number(e.target.value))}
     >
-      {Array.from({ length: MAX_YEAR - MIN_YEAR + 1 }, (_, i) => MIN_YEAR + i).map(
+      {selectableYears(isAdmin).map(
         (year) => <option key={year} value={year}>{year} 年</option>
       )}
     </select>
